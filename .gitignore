@@ -16,3 +16,4 @@ override.tf.json
 
 # Not to commit
 *.csv
+tracker/
