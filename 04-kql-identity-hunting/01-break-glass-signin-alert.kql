@@ -1,0 +1,24 @@
+// Detection: Emergency Access (Break-Glass) Account Sign-In Alert
+// Purpose  : Cloud-only break-glass accounts are excluded from Conditional Access
+//            and PIM, so preventive controls are bypassed. Any interactive or
+//            non-interactive sign-in attempt must trigger a high-severity alert.
+// Table    : SigninLogs (run alongside AADNonInteractiveUserSignInLogs if enabled)
+
+let BreakGlassAccounts = dynamic([
+    "bg-admin-01@<tenant>.onmicrosoft.com",
+    "bg-admin-02@<tenant>.onmicrosoft.com"
+]);
+SigninLogs
+| where TimeGenerated > ago(1h)
+| where UserPrincipalName in~ (BreakGlassAccounts)
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    AppDisplayName,
+    IPAddress,
+    Location = tostring(LocationDetails.countryOrRegion),
+    ResultType,
+    ResultDescription,
+    AuthenticationRequirement,
+    UserAgent
+| order by TimeGenerated desc

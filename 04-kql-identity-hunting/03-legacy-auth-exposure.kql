@@ -1,0 +1,14 @@
+// Hunting: Legacy Authentication Exposure (Pre-Enforcement CA002 Audit)
+// Purpose : Identify accounts and legacy protocols (IMAP, POP3, SMTP, ActiveSync)
+//           still authenticating without MFA before enforcing CA002 (Block Legacy Auth).
+// Table   : SigninLogs
+
+SigninLogs
+| where TimeGenerated > ago(14d)
+| where ClientAppUsed in ("Exchange ActiveSync", "Other clients")
+| summarize
+    SuccessfulLogins = countif(ResultType == "0"),
+    BlockedOrFailed  = countif(ResultType != "0"),
+    SourceIPs        = make_set(IPAddress, 10)
+    by UserPrincipalName, ClientAppUsed, AppDisplayName
+| order by SuccessfulLogins desc

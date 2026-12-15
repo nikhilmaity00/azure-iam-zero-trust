@@ -1,0 +1,18 @@
+// Hunting: Report-Only Conditional Access Simulation Impact
+// Purpose : Before switching CA001-CA005 from enabledForReportingButNotEnforced
+//           to enabled, measure which users and apps would be blocked.
+// Table   : SigninLogs
+
+SigninLogs
+| where TimeGenerated > ago(7d)
+| where isnotempty(ConditionalAccessPolicies)
+| mv-expand CAP = ConditionalAccessPolicies
+| extend
+    PolicyName   = tostring(CAP.displayName),
+    PolicyResult = tostring(CAP.result)
+| where PolicyResult == "reportOnlyFailure"
+| summarize
+    SimulatedBlocks = count(),
+    SampleIPs       = make_set(IPAddress, 5)
+    by PolicyName, UserPrincipalName, AppDisplayName, ClientAppUsed
+| order by SimulatedBlocks desc
