@@ -9,8 +9,11 @@
     4. Disables the account.
     5. Scrambles password with a 24-character cryptographic string.
     6. Removes directly assigned M365 license SKUs.
-    7. Strips user from security and M365 groups (protecting break-glass accounts).
-    8. Hides user from the Global Address List (GAL).
+    7. Removes assigned group memberships, skipping dynamic and break-glass groups.
+    8. Removes direct enterprise application app role assignments.
+    9. Hides user from the Global Address List (GAL).
+    Group-inherited application access follows group membership; application-local
+    accounts, sessions, and delegated OAuth consent grants are outside this step.
     
     Default behavior is safe dry-run (-WhatIf). Pass -Commit to apply real changes.
 .PARAMETER UserPrincipalName
@@ -41,16 +44,38 @@ $requiredModules = @(
     'Microsoft.Graph.Authentication',
     'Microsoft.Graph.Users',
     'Microsoft.Graph.Users.Actions',
-    'Microsoft.Graph.Groups'
+    'Microsoft.Graph.Groups',
+    'Microsoft.Graph.Applications'
 )
 
-foreach ($module in $requiredModules) {
-    if (-not (Get-Module -ListAvailable -Name $module)) {
-        Write-Host "[INIT] Module '$module' not found locally. Installing from PSGallery..." -ForegroundColor Yellow
-        Install-Module -Name $module -Scope CurrentUser -Repository PSGallery -Force -AllowClobber -ErrorAction Stop
+$graphVersion = [version]'2.42.0'
+$conflictingModules = @(Get-Module Microsoft.Graph* | Where-Object { $_.Version -ne $graphVersion })
+if ($conflictingModules.Count -gt 0) {
+    throw "A different Graph module version is already loaded. Start pwsh -NoProfile and rerun this script; required version is $graphVersion."
+}
+
+# Resolve every dependency before importing any Graph assemblies.
+$modulePaths = foreach ($module in $requiredModules) {
+    $installed = Get-Module -ListAvailable -Name $module |
+        Where-Object { $_.Version -eq $graphVersion } | Select-Object -First 1
+    if (-not $installed) {
+        Write-Host "[INIT] Installing '$module' version $graphVersion from PSGallery..." -ForegroundColor Yellow
+        Install-Module -Name $module -RequiredVersion $graphVersion -Scope CurrentUser -Repository PSGallery -Force -AllowClobber -ErrorAction Stop
+        $installed = Get-Module -ListAvailable -Name $module |
+            Where-Object { $_.Version -eq $graphVersion } | Select-Object -First 1
     }
-    if (-not (Get-Module -Name $module)) {
-        Import-Module $module -ErrorAction Stop
+    if (-not $installed) {
+        throw "Required module '$module' version $graphVersion was not found after installation."
+    }
+    $installed.Path
+}
+
+# Explicit paths prevent an older CurrentUser copy shadowing AllUsers modules.
+foreach ($modulePath in $modulePaths) {
+    try {
+        Import-Module -Name $modulePath -ErrorAction Stop
+    } catch {
+        throw "Failed to load Graph $graphVersion from '$modulePath'. If an older assembly is already loaded, start pwsh -NoProfile. Original error: $($_.Exception.Message)"
     }
 }
 
@@ -61,6 +86,7 @@ $targetScopes = @(
     'User.ReadWrite.All',
     'User.RevokeSessions.All',
     'GroupMember.ReadWrite.All',
+    'AppRoleAssignment.ReadWrite.All',
     'Directory.AccessAsUser.All'
 )
 
@@ -118,7 +144,7 @@ if (-not $user) {
 Write-Host "Target: $($user.UserPrincipalName) (ID: $($user.Id))`n" -ForegroundColor Yellow
 
 # Splatting table for WhatIf vs Live
-$p = @{}
+$p = @{ ErrorAction = 'Stop' }
 if ($isDryRun) { $p['WhatIf'] = $true }
 
 # -------------------------------------------------------------
@@ -140,7 +166,7 @@ Log-Action "Step 3: Scrambling password (ForceChangePasswordNextSignIn)" ($isDry
 Update-MgUser -UserId $user.Id -PasswordProfile @{ Password = $randomPwd; ForceChangePasswordNextSignIn = $true } @p
 
 # Step 4: Remove all directly assigned M365 licenses
-$licenseDetails = Get-MgUserLicenseDetail -UserId $user.Id -ErrorAction SilentlyContinue
+$licenseDetails = Get-MgUserLicenseDetail -UserId $user.Id -ErrorAction Stop
 if ($licenseDetails) {
     $skuIdsToRemove = $licenseDetails | Select-Object -ExpandProperty SkuId
     if ($skuIdsToRemove) {
@@ -152,28 +178,91 @@ if ($licenseDetails) {
 }
 
 # Step 5: Remove user from assigned security & M365 groups
-$memberships = Get-MgUserMemberOf -UserId $user.Id -All -ErrorAction SilentlyContinue
+$groupFailures = [System.Collections.Generic.List[string]]::new()
+$memberships = Get-MgUserMemberOf -UserId $user.Id -All -ErrorAction Stop
 if ($memberships) {
     foreach ($item in $memberships) {
         $grpId = $item.Id
         $grpName = $item.AdditionalProperties['displayName']
         if (-not $grpName) { $grpName = $item.Id }
 
-        # Guard: protect emergency access / break-glass groups
-        if ($grpName -match "break[-_]glass") {
-            Log-Action "Step 5: [GUARD] Skipping break-glass group: $grpName" "WARN"
+        $objectType = $item.AdditionalProperties['@odata.type']
+        if ($objectType -and $objectType -ne '#microsoft.graph.group') {
+            Log-Action "Step 5: Skipping non-group membership: $grpName ($objectType)" "INFO"
             continue
         }
 
-        Log-Action "Step 5: Removing from group: $grpName ($grpId)" ($isDryRun ? "DRY" : "LIVE")
-        Remove-MgGroupMemberByRef -GroupId $grpId -DirectoryObjectId $user.Id @p
+        try {
+            # memberOf may return only basic properties; read group metadata before removal.
+            $group = Get-MgGroup -GroupId $grpId -Property Id,DisplayName,GroupTypes -ErrorAction Stop
+            if (-not $group -or -not $group.DisplayName -or $null -eq $group.GroupTypes) {
+                throw "Group metadata is incomplete; membership was not changed."
+            }
+            $grpName = $group.DisplayName
+
+            if ($grpName -match "break[-_]glass") {
+                Log-Action "Step 5: [GUARD] Skipping break-glass group: $grpName ($grpId)" "WARN"
+                continue
+            }
+            if ($group.GroupTypes -contains 'DynamicMembership') {
+                Log-Action "Step 5: Skipping dynamic group: $grpName ($grpId). Membership is controlled by its rule." "INFO"
+                continue
+            }
+
+            Log-Action "Step 5: Removing from group: $grpName ($grpId)" ($isDryRun ? "DRY" : "LIVE")
+            Remove-MgGroupMemberByRef -GroupId $grpId -DirectoryObjectId $user.Id @p
+        } catch {
+            $failure = "$grpName ($grpId): $($_.Exception.Message)"
+            $groupFailures.Add($failure)
+            Log-Action "Step 5: FAILED: $failure. Continuing with remaining groups." "WARN"
+        }
     }
 } else {
     Log-Action "Step 5: User is not a direct member of any groups" "INFO"
 }
 
-# Step 6: Hide from Global Address List (GAL)
-Log-Action "Step 6: Hiding from Global Address List (ShowInAddressList = False)" ($isDryRun ? "DRY" : "LIVE")
+# Step 6: Remove direct enterprise application assignments (including default access).
+$appFailures = [System.Collections.Generic.List[string]]::new()
+try {
+    $appAssignments = @(Get-MgUserAppRoleAssignment -UserId $user.Id -All -ConsistencyLevel eventual -CountVariable appAssignmentCount -ErrorAction Stop)
+    $directAssignmentCount = 0
+    foreach ($assignment in $appAssignments) {
+        $appName = $assignment.ResourceDisplayName
+        if (-not $appName) { $appName = $assignment.ResourceId }
+        try {
+            if (-not $assignment.PrincipalId -or -not $assignment.Id) {
+                throw 'Assignment metadata is incomplete; assignment was not changed.'
+            }
+            # The user endpoint can include assignments inherited through groups.
+            if ($assignment.PrincipalId -ne $user.Id) {
+                Log-Action "Step 6: Skipping inherited application assignment: $appName (principal: $($assignment.PrincipalId))" "INFO"
+                continue
+            }
+            $directAssignmentCount++
+            Log-Action "Step 6: Removing direct application assignment: $appName (assignment: $($assignment.Id), role: $($assignment.AppRoleId))" ($isDryRun ? "DRY" : "LIVE")
+            Remove-MgUserAppRoleAssignment -UserId $user.Id -AppRoleAssignmentId $assignment.Id @p
+        } catch {
+            $failure = "Application '$appName' (assignment: $($assignment.Id)): $($_.Exception.Message)"
+            $appFailures.Add($failure)
+            Log-Action "Step 6: FAILED: $failure. Continuing with remaining assignments." "WARN"
+        }
+    }
+    if ($directAssignmentCount -eq 0 -and $appFailures.Count -eq 0) {
+        Log-Action "Step 6: No direct enterprise application assignments found for $UserPrincipalName" "INFO"
+    }
+} catch {
+    $failure = "Could not enumerate enterprise application assignments: $($_.Exception.Message)"
+    $appFailures.Add($failure)
+    Log-Action "Step 6: FAILED: $failure" "WARN"
+}
+
+# Step 7: Hide from Global Address List (GAL)
+Log-Action "Step 7: Hiding from Global Address List (ShowInAddressList = False)" ($isDryRun ? "DRY" : "LIVE")
 Update-MgUser -UserId $user.Id -ShowInAddressList:$false @p
 
-Write-Host "`nProcess completed for $UserPrincipalName." -ForegroundColor Green
+$accessFailures = @($groupFailures.ToArray()) + @($appFailures.ToArray())
+if ($accessFailures.Count -gt 0) {
+    throw "Offboarding incomplete for $UserPrincipalName. $($accessFailures.Count) group/application operation(s) failed and need follow-up:`n$($accessFailures -join "`n")"
+}
+
+Write-Host "`nProcess completed for $UserPrincipalName. Any skipped memberships are listed above." -ForegroundColor Green
