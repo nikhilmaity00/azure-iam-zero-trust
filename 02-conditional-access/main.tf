@@ -28,9 +28,9 @@ resource "azuread_conditional_access_policy" "ca004_require_compliant_device" {
   state        = "enabledForReportingButNotEnforced" # Always deploy in Report-Only first!
 
   conditions {
-    client_app_types    = ["browser", "mobileAppsAndDesktopClients"]
-#    sign_in_risk_levels = []
-#    user_risk_levels    = []
+    client_app_types = ["browser", "mobileAppsAndDesktopClients"]
+    #    sign_in_risk_levels = []
+    #    user_risk_levels    = []
 
     applications {
       included_applications = ["Office365"]
@@ -38,10 +38,10 @@ resource "azuread_conditional_access_policy" "ca004_require_compliant_device" {
 
     users {
       included_users = ["All"]
-      excluded_users = [var.break_glass_object_id,"GuestsOrExternalUsers"]
+      excluded_users = [var.break_glass_object_id, "GuestsOrExternalUsers"]
     }
     platforms {
-      included_platforms = ["windows","macOS","iOS","android"]
+      included_platforms = ["windows", "macOS", "iOS", "android"]
     }
   }
 
@@ -49,7 +49,7 @@ resource "azuread_conditional_access_policy" "ca004_require_compliant_device" {
     operator          = "OR"
     built_in_controls = ["compliantDevice"]
   }
-  
+
 }
 
 # CA001: Require Phishing-Resistant MFA + 4-Hour Session Timeout for Admins
