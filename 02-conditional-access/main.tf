@@ -77,7 +77,7 @@ resource "azuread_conditional_access_policy" "ca001_admin_phishing_resistant_mfa
 
   grant_controls {
     operator                          = "OR"
-    authentication_strength_policy_id = "00000000-0000-0000-0000-000000000004" # Built-in: Phishing-resistant MFA
+    authentication_strength_policy_id = "/policies/authenticationStrengthPolicies/00000000-0000-0000-0000-000000000004" # Built-in: Phishing-resistant MFA
   }
 
   session_controls {
